@@ -1,0 +1,9 @@
+# Copy to terraform.tfvars (or a per-environment terraform.<env>.tfvars) and fill in.
+# Do not commit real ARNs/secret values for anything other than this example's placeholders —
+# the secret's ARN is fine to store here (Secrets Manager, not the secret value itself),
+# but double-check with `git diff` before every commit out of habit.
+
+environment     = "production"
+container_image = "123456789012.dkr.ecr.us-east-1.amazonaws.com/checkout-api:1.4.2"
+
+database_password_secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:checkout-db-password-Ab12Cd"
