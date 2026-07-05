@@ -1,0 +1,152 @@
+name: terraform-service
+
+# Two independent flows in one file:
+#   1. module-checks   — gates changes to the reusable module itself (fmt/validate/lint/test),
+#                         no AWS credentials needed, runs on every PR.
+#   2. plan / apply     — the self-service GitOps path an *application* repo runs against
+#                         `examples/checkout-service` (standing in for that repo's own `infra/`):
+#                         plan-and-comment on PR, apply on merge to main, via OIDC (no static keys).
+
+on:
+  pull_request:
+    paths:
+      - "modules/**"
+      - "examples/**"
+  push:
+    branches: [main]
+    paths:
+      - "examples/**"
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write # required for OIDC -> AWS role assumption
+
+# Assumes internal-only contributors (no forks): `pull_request` (not `pull_request_target`)
+# is intentional here so plan runs against the PR's actual code, but that also means forked
+# PRs would not receive OIDC credentials — acceptable for an internal platform repo.
+
+env:
+  TF_VERSION: "1.9.5"
+
+jobs:
+  module-checks:
+    name: Module checks (fmt / validate / tflint / test)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: modules/ecs-fargate-service
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive
+
+      - name: terraform init (no backend, local only)
+        run: terraform init -backend=false
+
+      - name: terraform validate
+        run: terraform validate
+
+      - uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: latest
+
+      - name: tflint
+        run: |
+          tflint --config=../../.tflint.hcl --init
+          tflint --config=../../.tflint.hcl
+
+      - name: terraform test
+        run: terraform test
+
+  plan:
+    name: Plan (${{ matrix.environment }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        environment: [dev] # staging/production plans require an approved PR from a protected branch; see apply job
+    defaults:
+      run:
+        working-directory: examples/checkout-service
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (OIDC, no static keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111111111111:role/github-actions-terraform-${{ matrix.environment }}
+          aws-region: us-east-1
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=platform-tfstate-${{ matrix.environment }}" \
+            -backend-config="key=checkout-service/terraform.tfstate" \
+            -backend-config="region=us-east-1" \
+            -backend-config="dynamodb_table=platform-tfstate-lock-${{ matrix.environment }}"
+
+      - name: terraform plan
+        id: plan
+        run: |
+          terraform plan -input=false -var-file="terraform.${{ matrix.environment }}.tfvars" -out=tfplan
+          terraform show -no-color tfplan > plan_output.txt
+
+      - name: Comment plan on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('examples/checkout-service/plan_output.txt', 'utf8').slice(0, 60000);
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `#### Terraform Plan — ${{ matrix.environment }}\n<details><summary>Show plan</summary>\n\n\`\`\`\n${plan}\n\`\`\`\n</details>`,
+            });
+
+  apply:
+    name: Apply (${{ matrix.environment }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: ${{ matrix.environment }} # requires manual approval for staging/production via GitHub Environments
+    strategy:
+      matrix:
+        environment: [dev, staging, production]
+      max-parallel: 1
+    defaults:
+      run:
+        working-directory: examples/checkout-service
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (OIDC, no static keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111111111111:role/github-actions-terraform-${{ matrix.environment }}
+          aws-region: us-east-1
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=platform-tfstate-${{ matrix.environment }}" \
+            -backend-config="key=checkout-service/terraform.tfstate" \
+            -backend-config="region=us-east-1" \
+            -backend-config="dynamodb_table=platform-tfstate-lock-${{ matrix.environment }}"
+
+      - name: terraform apply
+        run: terraform apply -input=false -auto-approve -var-file="terraform.${{ matrix.environment }}.tfvars"
